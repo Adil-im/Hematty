@@ -1,0 +1,429 @@
+namespace hematty
+
+// Compile-time configuration: deliberately no config files, tabs, or splits.
+priv const FONT_SIZE: f32 = 14.0
+priv const COLS: u64 = 100
+priv const ROWS: u64 = 30
+priv const SCROLLBACK: u64 = 10_000
+priv const HELP: str = "hematty 0.1.0 — a Bloody simple terminal emulator\nUsage: hematty [--screenshot PATH] [-e PROGRAM [ARG...]]\n\nWithout -e, starts $$SHELL (or /bin/sh) interactively in the current directory.\nCmd+C / Cmd+V: copy / paste; Shift+PageUp / PageDown: scroll.\nMouse: select text and scroll. Cmd+Q: quit.\n--screenshot requires -e; captures the finished command (10-second limit).\n"
+
+priv struct Options {
+    program: str = ""
+    args: Vec<str> = []
+    screenshot: str = ""
+    help: bool = false
+    version: bool = false
+    error: str = ""
+}
+
+priv fn parse(words: Vec<str>) -> Options {
+    let opts = Options {}
+    let i: u64 = 0
+    while i < words.len() {
+        match words[i] {
+            "-h" | "--help" => { opts.help = true }
+            "-v" | "--version" => { opts.version = true }
+            "--screenshot" => {
+                i += 1
+                if i >= words.len() || words[i].is_empty() {
+                    opts.error = "--screenshot needs a path"
+                    return opts
+                }
+                opts.screenshot = words[i].clone()
+            }
+            "-e" => {
+                i += 1
+                if i >= words.len() || words[i].is_empty() {
+                    opts.error = "-e needs a program"
+                    return opts
+                }
+                opts.program = words[i].clone()
+                i += 1
+                while i < words.len() {
+                    opts.args.push(words[i].clone())
+                    i += 1
+                }
+                break
+            }
+            _ => {
+                opts.error = "unknown option: ${words[i]}"
+                return opts
+            }
+        }
+        i += 1
+    }
+    if !opts.screenshot.is_empty() && opts.program.is_empty() {
+        opts.error = "--screenshot requires -e PROGRAM [ARG...]"
+    }
+    opts
+}
+
+priv fn exit_code(status: pty.ExitStatus) -> u8 {
+    if status.code() is .Some(code) {
+        return if code <= 255 { code.to_u8() } else { 1 }
+    }
+    if status.signal() is .Some(sig) {
+        return if sig > 0 && sig < 128 { (128 + sig).to_u8() } else { 1 }
+    }
+    1
+}
+
+priv fn draw(pane: ui.terminal.PaneState, mut v: ui.View<u8>) {
+    ui.terminal.view_pane(pane, mut v)
+}
+
+priv fn on_message(mut _pane: ui.terminal.PaneState, move _msg: u8, move cmds: ui.Cmds<u8>) -> ui.Cmds<u8> {
+    cmds
+}
+
+priv fn metrics_for(sh: ui.Window, headless: bool) -> ui.terminal.CellMetrics needs { ui.WindowHost } {
+    let metrics = ui.terminal.CellMetrics.default_mono()
+    let width = sh.measure_text("MMMMMMMMMM", FONT_SIZE, ui.FACE_MONO, "") / 10.0
+    if std.f32.is_finite(width) && width >= 2.0 { metrics.cell_w = width }
+    if sh.font_metrics(FONT_SIZE, ui.FACE_MONO) is .Some(fm) {
+        if fm.valid() && fm.line_h() >= 8.0 {
+            metrics.cell_h = fm.line_h() * 1.12
+            metrics.ascent = fm.ascent
+            metrics.descent = fm.descent
+        }
+    }
+    metrics.scale_factor = if headless { 2.0 } else {
+        match sh.window_display() {
+            .Some(display) => display.scale * sh.ui_scale(),
+            .None => 1.0,
+        }
+    }
+    metrics
+}
+
+// Only deliberate user gestures may access the clipboard. OSC clipboard writes,
+// link opening, notifications, and filesystem-backed graphics are not enabled.
+priv fn dispatch(
+    mut actions: Vec<ui.terminal.PaneAction>,
+    mut session: ui.terminal.LocalSession,
+    sh: ui.Window,
+    mut pane: ui.terminal.PaneState,
+    user: bool,
+    now: u64,
+) needs { ui.WindowHost, pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
+    let pending = std.mem.replace(mut actions, Vec.new<ui.terminal.PaneAction>())
+    for action in move pending {
+        match move action {
+            .SendBytes(bytes) => {
+                session.enqueue_write(bytes.view_of()) catch {
+                    std.sys.IoError { kind, path } => {
+                        if kind is std.sys.IoKind.WouldBlock {
+                            let _ = sh.set_title("hematty — input queue full; input rejected")
+                            let _ = sh.haptic(ui.HAPTIC_GENERIC)
+                        } else {
+                            fail std.sys.IoError { kind, path }
+                        }
+                    },
+                }
+            }
+            .ResizePty { size, pixels } => { session.resize(size, pixels)? }
+            .CopyText(text) => { if user { let _ = sh.clipboard_write(text) } }
+            .RequestPaste => {
+                if user {
+                    if sh.clipboard_read() is .Some(text) {
+                        pane.handle_input(.Paste(text), now, mut actions)
+                        dispatch(mut actions, mut session, sh, mut pane, false, now)?
+                    }
+                }
+            }
+            .Bell | .TitleChanged(_) | .CwdChanged(_) | .OpenLink(_) | .OscExt(_) | .TmuxControl(_) => {}
+        }
+    }
+}
+
+priv fn present(
+    mut sh: ui.Window,
+    mut scene: ui.Scene<u8>,
+    mut pane: ui.terminal.PaneState,
+    headless: bool,
+) needs { ui.WindowHost } {
+    pane.flush_snapshot()
+    if pane.has_pending_media_sync() { pane.sync_gpu_media(mut sh) }
+    pane.dirty = false
+    scene.invalidate()
+    let kind = scene.step_host_with(pane, mut sh, draw)
+    if headless {
+        let _ = sh.present_offscreen(mut scene, kind, false)
+    } else {
+        let _ = sh.present(mut scene, kind, scene.wants_frame())
+    }
+    if !sh.has_pending_submit() { pane.mark_presented() }
+    if !headless && sh.has_cap(ui.CAP_IME) {
+        let cursor = match pane.snap.cursor {
+            .Visible { row, col, .. } => {
+                let wide = row < pane.snap.rows.len() && !(pane.snap.rows[row].line_size is vt.LineSize.Single)
+                let cell_w = pane.metrics.cell_w * if wide { 2.0 } else { 1.0 }
+                ui.ImeCursor.at(ui.Rect.new(
+                    pane.metrics.pad_x + col.to_f32() * cell_w,
+                    pane.metrics.pad_y + row.to_f32() * pane.metrics.cell_h,
+                    cell_w,
+                    pane.metrics.cell_h,
+                ), 0, 0)
+            }
+            .Hidden | .ScrolledAway => ui.ImeCursor.inactive(),
+        }
+        let _ = sh.set_ime_cursor(cursor)
+    }
+}
+
+priv fn event_loop(
+    mut sh: ui.Window,
+    mut scene: ui.Scene<u8>,
+    mut pane: ui.terminal.PaneState,
+    mut session: ui.terminal.LocalSession,
+    screenshot: str,
+) -> u8 needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Clock } fails { std.sys.IoError } {
+    let headless = !screenshot.is_empty()
+    let events = std.buf.filled<ui.engine.HostEvent>(128, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
+    let ime = std.buf.filled<u8>(4096, 0)
+    let tracker = ui.terminal.InputTracker.new()
+    let actions: Vec<ui.terminal.PaneAction> = []
+    let rx = std.bytes.Bytes.with_capacity(65536)
+    let platform = ui.terminal.HostPlatform.current()
+    let pointer_x: f32 = 0.0
+    let pointer_y: f32 = 0.0
+    let started = std.sys.Clock.now()
+    let child_status: Option<pty.ExitStatus> = .None
+    let eof = false
+    let first = true
+    while sh.is_open() {
+        let now = std.sys.Clock.now()
+        // Bound each drain batch so a noisy child cannot starve keyboard/window events.
+        for _ in 0..8 {
+            if eof { break }
+            rx.clear()
+            let result = session.poll_read(mut rx)?
+            if rx.len() > 0 {
+                pane.feed_deferred(rx.view_of(), now, mut actions)
+            }
+            match result {
+                .Ready(_) => {},
+                .Pending => { break },
+                .Eof => {
+                    eof = true
+                    break
+                },
+            }
+        }
+        dispatch(mut actions, mut session, sh, mut pane, false, now)?
+        if child_status is .None { child_status = session.try_wait() }
+        pane.set_password_input(session.line_mode() is pty.LineMode.CanonicalNoEcho)
+        pane.tick(now, mut actions)
+        dispatch(mut actions, mut session, sh, mut pane, false, now)?
+        if !eof {
+            let _ = session.flush_tx() catch {
+                std.sys.IoError { kind, path } => {
+                    if (kind is std.sys.IoKind.BrokenPipe) || (kind is std.sys.IoKind.Other { code } && code == std.os.EIO) {
+                        // The child may exit before its buffered output has reached EOF.
+                        session.clear_tx()
+                        0u64
+                    } else {
+                        fail std.sys.IoError { kind, path }
+                    }
+                },
+            }
+        }
+
+        if eof && child_status is .Some(status) {
+            if headless {
+                // Publish the final frame even if the child exited inside synchronized output.
+                pane.tick(now.saturating_add(ui.terminal.SYNC_HOLD_MAX_NS), mut actions)
+                present(mut sh, mut scene, mut pane, true)
+                if !sh.screenshot(screenshot) {
+                    fail std.sys.io(.Other { code: 0 }, screenshot)
+                }
+            }
+            return exit_code(status)
+        }
+        if headless {
+            if now - started >= 10_000_000_000 {
+                fail std.sys.io(.TimedOut, "screenshot command")
+            }
+            std.sys.Clock.sleep(std.time.millis(5))
+            continue
+        }
+        if pane.dirty || pane.has_pending_snapshot() || first || sh.has_pending_submit() {
+            present(mut sh, mut scene, mut pane, false)
+            if first {
+                sh.set_visible(true)
+                first = false
+            }
+        }
+        let count = {
+            let into = std.buf.slice_mut<ui.engine.HostEvent>(mut events, 0, 128)
+            sh.poll(8, mut into)
+        }
+        for i in 0..count {
+            let event = events.get(i)
+            if event.kind == ui.engine.EV_QUIT { return 0 }
+            let ev = ui.engine.HostEvent { t_ns: std.sys.Clock.now(), ..event }
+            if ev.kind == ui.engine.EV_MOVE || ev.kind == ui.engine.EV_DOWN || ev.kind == ui.engine.EV_UP {
+                pointer_x = ev.a.to_f32() / 16.0
+                pointer_y = ev.b.to_f32() / 16.0
+            }
+            if ev.kind == ui.engine.EV_RESIZE {
+                pane.set_metrics(metrics_for(sh, false), FONT_SIZE)
+                scene.input_with(mut pane, .Resize { width: ev.a.to_f32() / 16.0, height: ev.b.to_f32() / 16.0 }, draw, on_message)
+            }
+            let ime_text: str = if ev.kind == ui.engine.EV_PREEDIT || ev.kind == ui.engine.EV_COMMIT {
+                let into = std.buf.slice_mut<u8>(mut ime, 0, 4096)
+                let n = if ev.kind == ui.engine.EV_PREEDIT { sh.ime_preedit(mut into) } else { sh.ime_commit(mut into) }
+                std.text.from_utf8_slice(std.buf.slice<u8>(ime, 0, n)) ?? ""
+            } else { "" }
+            let ctx = ui.terminal.InputContext {
+                overlay_open: !(pane.overlay is ui.terminal.Overlay.None),
+                has_selection: pane.selection is .Some(_),
+                platform,
+            }
+            if ui.terminal.translate_host_event(ev, pane.metrics, pane.term.size(), pointer_x, pointer_y, ctx, ime_text, mut tracker) is .Some(input) {
+                pane.handle_input(input, ev.t_ns, mut actions)
+                dispatch(mut actions, mut session, sh, mut pane, true, ev.t_ns)?
+            }
+        }
+    }
+    0
+}
+
+priv fn run(opts: Options) -> u8
+    needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Stdio }
+    fails { std.sys.IoError }
+{
+    if !opts.error.is_empty() {
+        std.sys.Stdio.eprintln("hematty: ${opts.error}")
+        return 2
+    }
+    if opts.help {
+        std.sys.Stdio.write_out(HELP)?
+        return 0
+    }
+    if opts.version {
+        std.sys.Stdio.write_out("hematty 0.1.0\n")?
+        return 0
+    }
+    let program = if opts.program.is_empty() {
+        let shell = std.sys.Env.var("SHELL") ?? "/bin/sh"
+        if shell.is_empty() { "/bin/sh" } else { shell }
+    } else { opts.program.clone() }
+    let args: Vec<str> = if opts.program.is_empty() { ["-i"] } else { opts.args.clone() }
+    let headless = !opts.screenshot.is_empty()
+    let mode: ui.SurfaceMode = if headless {
+        .Headless { scale: .Retina2x }
+    } else {
+        .Standard { start_hidden: true, min_w_pt: 240.0, min_h_pt: 140.0 }
+    }
+    let sh = ui.Window.open(900.0, 600.0, "hematty", .Dark, mode)
+    if !sh.is_open() { fail std.sys.io(.Other { code: 0 }, "opening hematty window") }
+    let metrics = metrics_for(sh, headless)
+    let width = COLS.to_f32() * metrics.cell_w + metrics.pad_x * 2.0
+    let height = ROWS.to_f32() * metrics.cell_h + metrics.pad_y * 2.0
+    sh.set_logical_size(width.to_u32(), height.to_u32())
+    let pane = ui.terminal.PaneState.with_scrollback(ROWS, COLS, .Dark, SCROLLBACK, ui.terminal.HostPlatform.current())
+    pane.set_metrics(metrics, FONT_SIZE)
+    pane.cursor_blink_enabled = false
+    let session = ui.terminal.LocalSession.spawn(program, args, "", vt.GridSize { rows: ROWS, cols: COLS }) catch {
+        std.sys.IoError { kind, path } => {
+            sh.close()
+            fail std.sys.IoError { kind, path }
+        },
+    }
+    let scene = ui.Scene.open<u8>(512, width, height)
+    scene.prefer(.Instant)
+    let result = try event_loop(mut sh, mut scene, mut pane, mut session, opts.screenshot)
+    pane.release_gpu_media(mut sh)
+    scene.close()
+    sh.close()
+    let _ = session.kill_and_close()
+    match move result {
+        .Ok(code) => code,
+        .Err(err) => { fail move err },
+    }
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.SystemEnv,
+        std.sys.SystemStdio,
+        std.sys.SystemProcess,
+        std.sys.Clock.Live,
+        std.os.Libc,
+        pty.PtySys,
+        ui.WindowHost,
+    } {
+        std.sys.Process.ignore_sigpipe()
+        run(parse(std.os.args())) catch {
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("hematty: ${std.text.show(kind)}: $path")
+                1
+            },
+        }
+    }
+}
+
+test "CLI preserves program arguments verbatim" {
+    let opts = parse(["-e", "/bin/sh", "-c", "printf hello", "--help"])
+    assert opts.error.is_empty()
+    assert opts.program == "/bin/sh"
+    assert opts.args == ["-c", "printf hello", "--help"]
+    assert !opts.help
+}
+
+test "CLI rejects missing values and unknown options" {
+    assert !parse(["-e"]).error.is_empty()
+    assert !parse(["--screenshot"]).error.is_empty()
+    assert !parse(["--screenshot", "x.png"]).error.is_empty()
+    assert !parse(["--unknown"]).error.is_empty()
+    assert parse([]).error.is_empty()
+    assert parse(["--help"]).help
+}
+
+test "child exit and signal statuses are preserved" {
+    assert exit_code(.Exited(0)) == 0
+    assert exit_code(.Exited(7)) == 7
+    assert exit_code(.Signaled(15)) == 143
+    assert exit_code(.Unknown) == 1
+}
+
+test "PTY transmits input, resizes, exposes terminal environment, and reaps the child" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Clock.Live } {
+        let result = try {
+            let session = ui.terminal.LocalSession.spawn(
+                "/bin/sh", ["-c", "read line; stty size; printf 'ENV=%s,%s INPUT=%s' \"$$TERM\" \"$$COLORTERM\" \"$$line\"; exit 7"],
+                "", vt.GridSize { rows: 30, cols: 100 },
+            )?
+            defer { let _ = session.kill_and_close() }
+            session.resize(vt.GridSize { rows: 24, cols: 80 }, .None)?
+            let _ = session.send("hello\n")?
+            let output = std.bytes.Bytes.new()
+            let start = std.sys.Clock.now()
+            let eof = false
+            let status: Option<pty.ExitStatus> = .None
+            while std.sys.Clock.now() - start < 3_000_000_000 {
+                if !eof {
+                    if session.poll_read(mut output)? is ui.terminal.PollRead.Eof { eof = true }
+                }
+                if status is .None { status = session.try_wait() }
+                if eof && status is .Some(_) { break }
+                let _ = session.wait_readable(2)
+            }
+            assert eof
+            assert status == .Some(pty.ExitStatus.Exited(7))
+            let text = output.to_str() ?? ""
+            assert text.contains("24 80")
+            assert text.contains("ENV=xterm-256color,truecolor INPUT=hello")
+        }
+        assert result.is_ok()
+    }
+}
+
+test "CLI accepts headless command capture" {
+    let opts = parse(["--screenshot", "test.png", "-e", "/bin/echo", "hello"])
+    assert opts.error.is_empty()
+    assert opts.screenshot == "test.png"
+    assert opts.program == "/bin/echo"
+    assert opts.args == ["hello"]
+}
