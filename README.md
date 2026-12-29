@@ -1,6 +1,12 @@
-# Hematty
 
-A simple terminal emulator for macOS, written in Blood.
+<div align='center'>
+
+<img src="hematty-smaller-wordmark.svg" alt="hematty" width="300">
+
+**A stupidly simple terminal emulator for MacOS, written in Blood.**
+
+</div>
+
 
 
 ## How it works

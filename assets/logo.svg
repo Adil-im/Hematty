@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1560 371" role="img" aria-label="Hematty"><title>Hematty</title><defs>
+ <radialGradient id="body" cx="38%" cy="23%" r="83%" gradientTransform="translate(0 .02)">
+  <stop stop-color="#ff3946"/><stop offset=".42" stop-color="#ef1026"/><stop offset=".73" stop-color="#c50819"/><stop offset=".94" stop-color="#91000e"/><stop offset="1" stop-color="#a40514"/>
+ </radialGradient>
+ <radialGradient id="face" cx="48%" cy="46%" r="56%">
+  <stop stop-color="#490009"/><stop offset=".43" stop-color="#70000d"/><stop offset=".59" stop-color="#a00516"/><stop offset=".74" stop-color="#ed1428"/><stop offset=".86" stop-color="#ff3041"/><stop offset=".95" stop-color="#ee182c" stop-opacity=".65"/><stop offset="1" stop-color="#e31023" stop-opacity="0"/>
+ </radialGradient>
+ <radialGradient id="light" cx="38%" cy="13%" r="65%">
+  <stop stop-color="#ff6670" stop-opacity=".24"/><stop offset=".65" stop-color="#ff3946" stop-opacity="0"/>
+ </radialGradient>
+<filter id="ink" x="-6%" y="-6%" width="112%" height="112%" color-interpolation-filters="sRGB"><feTurbulence type="fractalNoise" baseFrequency="0.00346 0.00449" numOctaves="2" seed="3" result="n"/><feDisplacementMap in="SourceGraphic" in2="n" scale="13.74294" xChannelSelector="R" yChannelSelector="G"/></filter></defs><g transform="translate(-15 -4) scale(.74)"><g transform="translate(256 256) rotate(-38)">
+ <ellipse rx="220" ry="168" fill="url(#body)"/>
+ <ellipse cy="-16" rx="218" ry="148" fill="url(#face)"/>
+ <ellipse rx="220" ry="168" fill="url(#light)"/>
+</g></g><g transform="translate(400 55.375) scale(.75)" fill="#dc1f3a" fill-rule="evenodd" filter="url(#ink)"><path transform="translate(0 0)" d="M0 0H73V131H111V0H184V347H111V195H73V347H0Z"/><path transform="translate(208 0)" d="M0 0H151V64H73V137H148V199H73V283H156V347H0Z"/><path transform="translate(388 0)" d="M0 347V0H101L137 184L173 0H274V347H204V102L164 347H110L70 102V347Z"/><path transform="translate(686 0)" d="M0 347L49 0H151L200 347H126L119 290H80L73 347ZM88 231H111L99 68Z"/><path transform="translate(910 0)" d="M0 0H174V66H124V347H50V66H0Z"/><path transform="translate(1108 0)" d="M0 0H174V66H124V347H50V66H0Z"/><path transform="translate(1306 0)" d="M0 0H74L102 132L130 0H204L138 222V347H65V222Z"/></g></svg>
