@@ -1,7 +1,7 @@
 
 <div align='center'>
 
-<img src="hematty-smaller-wordmark.svg" alt="hematty" width="300">
+<img src="assets/logo.svg" alt="hematty" width="300">
 
 **A stupidly simple terminal emulator for MacOS, written in Blood.**
 
